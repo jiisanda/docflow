@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta
+import hashlib
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
 from fastapi import Depends
@@ -60,6 +61,51 @@ def create_refresh_token(
     }
 
     return jwt.encode(to_encode, settings.jwt_secret_key, settings.algorithm)
+
+
+# Password-reset tokens are signed with a key derived from the JWT secret, so one can
+# never pass as an access token (and vice versa). Each carries a fingerprint of the
+# password hash it was issued against: once the password changes, the token is dead,
+# which makes it single-use without storing anything.
+PASSWORD_RESET_TTL = timedelta(minutes=30)
+_PASSWORD_RESET_PURPOSE = "password-reset"
+
+
+def _password_reset_key() -> str:
+    return f"{settings.jwt_secret_key}:{_PASSWORD_RESET_PURPOSE}"
+
+
+def _hash_fingerprint(hashed_password: str) -> str:
+    return hashlib.sha256(hashed_password.encode()).hexdigest()[:16]
+
+
+def create_password_reset_token(user_id: str, hashed_password: str) -> str:
+    to_encode = {
+        "exp": datetime.now(timezone.utc) + PASSWORD_RESET_TTL,
+        "sub": user_id,
+        "purpose": _PASSWORD_RESET_PURPOSE,
+        "pwf": _hash_fingerprint(hashed_password),
+    }
+    return jwt.encode(to_encode, _password_reset_key(), settings.algorithm)
+
+
+def read_password_reset_token(token: str) -> tuple[str, str] | None:
+    """Returns (user_id, password fingerprint), or None if invalid or expired."""
+    try:
+        payload = jwt.decode(
+            token, _password_reset_key(), algorithms=[settings.algorithm]
+        )
+    except JWTError:
+        return None
+    if payload.get("purpose") != _PASSWORD_RESET_PURPOSE:
+        return None
+    if not payload.get("sub") or not payload.get("pwf"):
+        return None
+    return payload["sub"], payload["pwf"]
+
+
+def password_reset_token_matches(fingerprint: str, hashed_password: str) -> bool:
+    return fingerprint == _hash_fingerprint(hashed_password)
 
 
 def verify_access_token(token: str, credentials_exception):

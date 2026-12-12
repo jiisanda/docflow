@@ -78,7 +78,7 @@ class NotifyRepo:
             HTTP_404: If no notification with the given ID is found.
         """
 
-        stmt = select(Notify).where(Notify.receiver_id == user.id and Notify.id == n_id)
+        stmt = select(Notify).where(Notify.receiver_id == user.id, Notify.id == n_id)
 
         try:
             result = (await self.session.execute(stmt)).scalar_one_or_none()
@@ -122,7 +122,7 @@ class NotifyRepo:
 
         stmt = (
             update(Notify)
-            .where(Notify.receiver_id == user.id and Notify.status != NotifyEnum.read)
+            .where(Notify.receiver_id == user.id, Notify.status != NotifyEnum.read)
             .values({Notify.status: NotifyEnum.read})
         )
 
@@ -151,11 +151,7 @@ class NotifyRepo:
         """
         stmt = (
             update(Notify)
-            .where(
-                Notify.receiver_id == user.id
-                and Notify.id == n_id
-                and Notify.status != updated_status.status
-            )
+            .where(Notify.receiver_id == user.id, Notify.id == n_id)
             .values({Notify.status: updated_status.status})
         )
 

@@ -1,6 +1,6 @@
 from typing import Any, Coroutine
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.auth_utils import (
@@ -8,10 +8,14 @@ from app.api.dependencies.auth_utils import (
     verify_password,
     create_access_token,
     create_refresh_token,
+    password_reset_token_matches,
+    read_password_reset_token,
 )
 from app.core.exceptions import http_400, http_403
 from app.db.tables.auth.auth import User
-from app.schemas.auth.bands import UserOut, UserAuth
+from app.schemas.auth.bands import TokenData, UserOut, UserAuth
+
+INVALID_RESET_LINK = "This reset link is invalid or has expired. Request a new one."
 
 
 class AuthRepository:
@@ -22,7 +26,7 @@ class AuthRepository:
         self, userdata: UserAuth
     ) -> Coroutine[Any, Any, Any | None]:
         stmt = select(User).where(
-            User.username == userdata.username or User.email == userdata.email
+            or_(User.username == userdata.username, User.email == userdata.email)
         )
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
@@ -73,3 +77,33 @@ class AuthRepository:
                 subject={"id": user.get("id"), "username": user.get("username")}
             ),
         }
+
+    async def _set_password(self, user: User, new_password: str) -> None:
+        user.password = get_hashed_password(password=new_password)
+        await self.session.commit()
+
+    async def change_password(
+        self, user: TokenData, current_password: str, new_password: str
+    ) -> None:
+        db_user = await self.get_user(field="username", detail=user.username)
+        if db_user is None or not verify_password(
+            password=current_password, hashed_password=db_user.password
+        ):
+            raise http_403(msg="Current password is incorrect.")
+        await self._set_password(db_user, new_password)
+
+    async def reset_password(self, token: str, new_password: str) -> None:
+        claims = read_password_reset_token(token)
+        if claims is None:
+            raise http_400(msg=INVALID_RESET_LINK)
+        user_id, fingerprint = claims
+
+        db_user = (
+            await self.session.execute(select(User).where(User.id == user_id))
+        ).scalar_one_or_none()
+        # A changed password means this link was already used (or superseded).
+        if db_user is None or not password_reset_token_matches(
+            fingerprint, db_user.password
+        ):
+            raise http_400(msg=INVALID_RESET_LINK)
+        await self._set_password(db_user, new_password)
