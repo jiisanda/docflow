@@ -54,11 +54,10 @@ async def perm_delete(
     if delete_all:
         await meta_repo.empty_bin(owner=user)
     else:
-        doc = await meta_repo.bin_list(owner=user)
-        for docs in doc.get("response"):
-            if docs.DocumentMetadata.name == file:
-                doc_id = docs.DocumentMetadata.id
-                await meta_repo.perm_delete_a_doc(document=doc_id, owner=user)
+        trash = await meta_repo.bin_list(owner=user)
+        for doc in trash.get("response"):
+            if doc.name == file:
+                await meta_repo.perm_delete_a_doc(document=doc.id, owner=user)
 
 
 class DocumentRepository:

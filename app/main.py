@@ -9,6 +9,8 @@ from app.db.models import check_tables
 from app.logs.logger import docflow_logger
 from app.scripts.bucket_encryption import ensure_bucket_encryption
 from app.scripts.init_bucket import create_bucket_if_not_exists
+from app.search.client import search_client
+from app.search.index import ensure_index
 
 
 @asynccontextmanager
@@ -24,6 +26,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         docflow_logger.error(f"Error during startup: {e}")
         raise
+
+    # Search is optional: if the cluster is down, the app runs and /search answers 503.
+    if search_client.enabled:
+        try:
+            await ensure_index()
+        except Exception as e:
+            docflow_logger.warning(f"Search index not ready at startup: {e}")
     yield
 
 

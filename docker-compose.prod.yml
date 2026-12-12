@@ -18,3 +18,36 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  # Optional self-hosted search: `docker compose --profile search up -d`.
+  # For most cloud deployments use a managed service instead (Elastic Cloud or AWS
+  # OpenSearch Service) and just set SEARCH_URL and its credentials in app/.env; see
+  # app/docs/features/search.md. If you use this service, set in app/.env:
+  #   SEARCH_URL=https://opensearch:9200
+  #   SEARCH_USERNAME=admin
+  #   SEARCH_PASSWORD=<same as OPENSEARCH_INITIAL_ADMIN_PASSWORD>
+  #   SEARCH_VERIFY_TLS=false   (OpenSearch's self-signed certificates, private network only)
+  opensearch:
+    image: opensearchproject/opensearch:3.3.0
+    profiles: ["search"]
+    env_file: app/.env   # provides OPENSEARCH_INITIAL_ADMIN_PASSWORD
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # No ports: only the API reaches it, over the compose network.
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsk -u \"admin:$$OPENSEARCH_INITIAL_ADMIN_PASSWORD\" 'https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    restart: unless-stopped
+
+volumes:
+  opensearch-data:

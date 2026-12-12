@@ -1,7 +1,15 @@
 from typing import Any, Dict, List, Union
 from uuid import UUID
 
-from fastapi import APIRouter, status, Body, Depends, Query, HTTPException
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    status,
+    Body,
+    Depends,
+    Query,
+    HTTPException,
+)
 
 from app.api.dependencies.repositories import get_key, get_repository
 from app.api.dependencies.auth_utils import get_current_user
@@ -9,6 +17,7 @@ from app.core.exceptions import http_403, http_404
 from app.db.repositories.auth.auth import AuthRepository
 from app.db.repositories.documents.documents_metadata import DocumentMetadataRepository
 from app.schemas.auth.bands import TokenData
+from app.search import index as search_index
 from app.schemas.documents.bands import DocumentMetadataPatch
 from app.schemas.documents.documents_metadata import (
     DocumentMetadataCreate,
@@ -25,6 +34,7 @@ router = APIRouter(tags=["Document MetaData"])
     name="upload_documents_metadata",
 )
 async def upload_document_metadata(
+    background: BackgroundTasks,
     document_upload: DocumentMetadataCreate = Body(...),
     repository: DocumentMetadataRepository = Depends(
         get_repository(DocumentMetadataRepository)
@@ -48,7 +58,12 @@ async def upload_document_metadata(
         raise http_403(msg="s3_url must reference an object owned by the current user.")
 
     document_upload.owner_id = user.id
-    return await repository.upload(document_upload=document_upload)
+    created = await repository.upload(document_upload=document_upload)
+    await repository.session.commit()  # before the index sync reads it
+    background.add_task(
+        search_index.run_sync, search_index.refresh_document, created.id
+    )
+    return created
 
 
 @router.get(
@@ -116,6 +131,7 @@ async def get_document_metadata(
     name="update_doc_metadata_details",
 )
 async def update_doc_metadata_details(
+    background: BackgroundTasks,
     document: Union[str, UUID],
     document_patch: DocumentMetadataPatch = Body(...),
     repository: DocumentMetadataRepository = Depends(
@@ -147,13 +163,18 @@ async def update_doc_metadata_details(
     except Exception as e:
         raise http_404(msg=f"No Document with: {document}") from e
 
-    return await repository.patch(
+    updated = await repository.patch(
         document=document,
         document_patch=document_patch,
         owner=user,
         user_repo=user_repository,
         is_owner=True,
     )
+    await repository.session.commit()  # before the index sync reads it
+    background.add_task(
+        search_index.run_sync, search_index.refresh_document, updated.id
+    )
+    return updated
 
 
 @router.delete(
@@ -162,6 +183,7 @@ async def update_doc_metadata_details(
     name="delete_document_metadata",
 )
 async def delete_document_metadata(
+    background: BackgroundTasks,
     document: Union[str, UUID],
     repository: DocumentMetadataRepository = Depends(
         get_repository(DocumentMetadataRepository)
@@ -185,11 +207,13 @@ async def delete_document_metadata(
     """
 
     try:
-        await repository.get(document=document, owner=user)
+        doc = await repository.get(document=document, owner=user)
     except Exception as e:
         raise http_404(msg=f"No document with the detail: {document}.") from e
 
-    return await repository.delete(document=document, owner=user)
+    await repository.delete(document=document, owner=user)
+    await repository.session.commit()  # before the index sync reads it
+    background.add_task(search_index.run_sync, search_index.refresh_document, doc.id)
 
 
 # Archiving
@@ -202,6 +226,7 @@ async def delete_document_metadata(
     name="archive_a_document",
 )
 async def archive(
+    background: BackgroundTasks,
     file_name: str,
     repository: DocumentMetadataRepository = Depends(
         get_repository(DocumentMetadataRepository)
@@ -221,7 +246,12 @@ async def archive(
 
     """
 
-    return await repository.archive(file=file_name, user=user)
+    archived = await repository.archive(file=file_name, user=user)
+    await repository.session.commit()  # before the index sync reads it
+    background.add_task(
+        search_index.run_sync, search_index.refresh_by_name, user.id, file_name
+    )
+    return archived
 
 
 @router.get(
@@ -258,6 +288,7 @@ async def archive_list(
     name="remove_doc_from_archive",
 )
 async def un_archive(
+    background: BackgroundTasks,
     file: str,
     repository: DocumentMetadataRepository = Depends(
         get_repository(DocumentMetadataRepository)
@@ -277,4 +308,9 @@ async def un_archive(
 
     """
 
-    return await repository.un_archive(file=file, user=user)
+    restored = await repository.un_archive(file=file, user=user)
+    await repository.session.commit()  # before the index sync reads it
+    background.add_task(
+        search_index.run_sync, search_index.refresh_by_name, user.id, file
+    )
+    return restored

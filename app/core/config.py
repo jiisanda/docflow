@@ -54,6 +54,20 @@ class GlobalConfig(BaseSettings):
     smtp_port: int = int(os.environ.get("SMTP_PORT", "587"))
     email: str = os.environ.get("EMAIL", "")
     app_pw: str = os.environ.get("APP_PASSWORD", "")
+    # Full-text search: OpenSearch (local, self-hosted, AWS OpenSearch Service) or
+    # Elasticsearch (Elastic Cloud, self-hosted). Leave SEARCH_URL empty to turn it off.
+    search_url: str = os.environ.get("SEARCH_URL", "")
+    search_index: str = os.environ.get("SEARCH_INDEX", "docflow-documents")
+    search_username: str = os.environ.get("SEARCH_USERNAME", "")
+    search_password: str = os.environ.get("SEARCH_PASSWORD", "")
+    # Elastic Cloud / Elasticsearch API key (the encoded form Kibana shows).
+    search_api_key: str = os.environ.get("SEARCH_API_KEY", "")
+    # AWS OpenSearch Service: sign requests with the AWS_* credentials and region.
+    search_aws_sigv4: bool = os.environ.get("SEARCH_AWS_SIGV4", "").lower() == "true"
+    search_verify_tls: bool = (
+        os.environ.get("SEARCH_VERIFY_TLS", "true").lower() != "false"
+    )
+    search_replicas: int = int(os.environ.get("SEARCH_REPLICAS", "0"))
 
     @property
     def db_echo_log(self) -> bool:

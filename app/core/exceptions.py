@@ -36,3 +36,8 @@ def http_409(msg: str = "Entity already exists...") -> HTTPException:
 def http_500(msg: str = "Internal Server Error") -> HTTPException:
     """Raised when error caused due to internal server"""
     return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=msg)
+
+
+def http_503(msg: str = "Service unavailable") -> HTTPException:
+    """A dependency (e.g. the search cluster) is down or not configured."""
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=msg)

@@ -12,6 +12,10 @@ SUPPORTED_FILE_TYPES = {
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
     "application/vnd.ms-powerpoint": "ppt",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+    # OpenDocument (LibreOffice, Google Docs exports)
+    "application/vnd.oasis.opendocument.text": "odt",
+    "application/vnd.oasis.opendocument.spreadsheet": "ods",
+    "application/vnd.oasis.opendocument.presentation": "odp",
     "application/zip": "zip",
     "application/x-gzip": "gzip",
     "application/x-tar": "tar",

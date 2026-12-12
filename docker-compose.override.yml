@@ -11,6 +11,10 @@ services:
       - ./:/usr/src/app:ro
       - ./logs:/usr/src/app/logs
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --proxy-headers --forwarded-allow-ips=*
+    environment:
+      # Local full-text search. Search is optional: if OpenSearch is down, the app still
+      # runs and /v2/search answers 503.
+      SEARCH_URL: http://opensearch:9200
 
   postgres:
     ports:
@@ -53,6 +57,31 @@ services:
       - rustfs-data:/data
       - rustfs-kms:/kms   # key files kept apart from object data
 
+  # Full-text search, dev only: single node, security plugin off, no TLS. For cloud
+  # deployments point SEARCH_URL at Elastic Cloud or AWS OpenSearch Service instead
+  # (see app/docs/features/search.md).
+  opensearch:
+    image: opensearchproject/opensearch:3.3.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:9200:9200"   # local only, for curl and debugging
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+
   ui:
     image: node:22-alpine
     working_dir: /ui
@@ -91,6 +120,7 @@ services:
       - ./nginx/dev:/etc/nginx/docflow:ro
 
 volumes:
+  opensearch-data:
   rustfs-data:
   rustfs-kms:
   ui-node-modules:

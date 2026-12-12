@@ -242,11 +242,10 @@ class DocumentMetadataRepository:
         try:
             db_document = await self._get_instance(document=document, owner=owner)
 
+            # Tags, categories and type are kept so a restored file comes back whole;
+            # access is revoked, since a file in the trash shouldn't stay shared.
             setattr(db_document, "status", StatusEnum.deleted)
-            setattr(db_document, "tags", None)
             setattr(db_document, "access_to", None)
-            setattr(db_document, "file_type", None)
-            setattr(db_document, "categories", None)
             setattr(
                 db_document,
                 "deleted_at",
@@ -288,8 +287,11 @@ class DocumentMetadataRepository:
             .where(DocumentMetadata.owner_id == owner.id)
             .where(DocumentMetadata.name == file)
             .where(DocumentMetadata.status == StatusEnum.deleted)
+            # The trash can hold several files with one name; restore the latest
+            # (deleted_at is the purge date, trash time + 30 days).
+            .order_by(DocumentMetadata.deleted_at.desc())
         )
-        db_doc = (await self.session.execute(stmt)).scalar_one_or_none()
+        db_doc = (await self.session.execute(stmt)).scalars().first()
         if db_doc is None:
             raise http_404(msg=f"'{file}' not found in trash")
 

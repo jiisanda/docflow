@@ -3,6 +3,11 @@ LABEL authors="jiisanda"
 
 WORKDIR /usr/src/app
 
+# catdoc: text extraction from old binary Word (.doc) files, for search.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends catdoc \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements/api.txt ./
 
 RUN pip install --upgrade pip
