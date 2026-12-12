@@ -1,18 +1,16 @@
-import asyncio
 import os
 import secrets
 import tempfile
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Union, List
 
-import boto3
-from botocore.config import Config
 from botocore.exceptions import NoCredentialsError
 from sqlalchemy import select, update, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.mail_service import mail_service
 from app.api.dependencies.repositories import get_key
+from app.api.dependencies.s3_presign import presigned_get_url
 from app.core.config import settings
 from app.core.exceptions import http_404, http_500
 from app.db.tables.auth.auth import User
@@ -30,21 +28,6 @@ class DocumentSharingRepository:
     """
 
     def __init__(self, session: AsyncSession) -> None:
-        boto3_config = {
-            "aws_access_key_id": settings.aws_access_key_id,
-            "aws_secret_access_key": settings.aws_secret_key,
-            "region_name": settings.aws_region,
-        }
-        # This client only signs URLs that browsers open, so it must use the public
-        # endpoint: the signature covers the host. Signing is local (no network call).
-        if endpoint := settings.s3_public_endpoint_url or settings.s3_endpoint_url:
-            boto3_config["endpoint_url"] = endpoint
-
-        self.client = boto3.client(
-            "s3",
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
-            **boto3_config,
-        )
         self.session = session
 
     async def get_user_mail(self, user: TokenData):
@@ -59,23 +42,25 @@ class DocumentSharingRepository:
     async def _generate_id() -> str:
         return secrets.token_urlsafe(8)
 
-    async def _get_saved_links(self, filename: str) -> Dict[str, Any]:
-
-        stmt = select(DocumentSharing).where(DocumentSharing.filename == filename)
+    async def _get_saved_links(self, owner_id: str, filename: str) -> Dict[str, Any]:
+        # Scoped to the owner: two users can each have a file with the same name.
+        stmt = select(DocumentSharing).where(
+            DocumentSharing.owner_id == owner_id, DocumentSharing.filename == filename
+        )
 
         result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def update_visits(self, filename: str, visits_left: int):
+    async def update_visits(self, url_id: str, visits_left: int):
         if visits_left > 1:
             await self.session.execute(
                 update(DocumentSharing)
-                .where(DocumentSharing.filename == filename)
+                .where(DocumentSharing.url_id == url_id)
                 .values(visits=visits_left - 1)
             )
         elif visits_left == 1:
             await self.session.execute(
-                delete(DocumentSharing).where(DocumentSharing.filename == filename)
+                delete(DocumentSharing).where(DocumentSharing.url_id == url_id)
             )
         await self.session.commit()
 
@@ -93,20 +78,13 @@ class DocumentSharingRepository:
         self, doc: Dict[str, Any]
     ) -> Union[str, Dict[str, str]]:
         try:
-            params = {
-                "Bucket": settings.s3_bucket,
-                "Key": await get_key(s3_url=doc["s3_url"]),
-            }
-            response = await asyncio.to_thread(
-                self.client.generate_presigned_url,
-                "get_object",
-                Params=params,
-                ExpiresIn=3600,
+            return await presigned_get_url(
+                await get_key(s3_url=doc["s3_url"]),
+                expires_in=3600,
+                download_as=doc.get("name"),
             )
         except NoCredentialsError as e:
             return {"error": f"Invalid AWS Credentials: {e}"}
-
-        return response
 
     async def get_shareable_link(
         self, owner_id: str, url: str, visits: int, filename: str, share_to: List[str]
@@ -115,15 +93,10 @@ class DocumentSharingRepository:
         # task to clean uo the database for expired links
         await self.cleanup_expired_links()
 
-        if ans := await self._get_saved_links(filename=filename):
-            ans = ans.__dict__
-            return {
-                "note": f"Links already shared... valid Till {ans['expires_at']}",
-                "response": {
-                    "shareable_link": f"{settings.host_url}{settings.api_prefix}/doc/{ans['url_id']}",
-                    "visits_left": ans["visits"],
-                },
-            }
+        if existing := await self._get_saved_links(
+            owner_id=owner_id, filename=filename
+        ):
+            return self._link_response(existing, already_shared=True)
 
         url_id = await self._generate_id()
         share_entry = DocumentSharing(
@@ -140,66 +113,89 @@ class DocumentSharingRepository:
             await self.session.commit()
             await self.session.refresh(share_entry)
 
-            response = share_entry.__dict__
-            return {
-                "shareable_link": f"{settings.host_url}{settings.api_prefix}/doc/{response['url_id']}",
-                "visits": response["visits"],
-            }
+            return self._link_response(share_entry, already_shared=False)
         except Exception as e:
             raise http_500() from e
 
-    async def get_redirect_url(self, url_id: str):
+    @staticmethod
+    def _link_response(link: DocumentSharing, already_shared: bool) -> Dict[str, Any]:
+        """Same shape whether the link is new or an existing one is handed back."""
+        return {
+            # Points at the UI, which signs the user in if needed and then calls
+            # /doc/{url_id}/url with their token (a plain link can't carry one).
+            "shareable_link": f"{settings.host_url.rstrip('/')}/?share={link.url_id}",
+            "visits_left": link.visits,
+            "expires_at": link.expires_at,
+            "already_shared": already_shared,
+        }
 
-        stmt = select(DocumentSharing).where(DocumentSharing.url_id == url_id)
+    async def open_shared(self, user: TokenData, url_id: str) -> Dict[str, Any]:
+        """
+        Check that `user` may open shared link `url_id`, count the visit, and return the
+        file's presigned URL. Every refusal (unknown, expired, used up, not shared with
+        this user) gets the same 404, so the answer doesn't reveal whether a link exists.
+        """
+        not_found = http_404(
+            msg="This link doesn't exist, has expired, or isn't shared with you."
+        )
 
-        result = await self.session.execute(stmt)
-        try:
-            result = result.scalar_one_or_none().__dict__
-
-            await self.update_visits(
-                filename=result["filename"], visits_left=result["visits"]
+        link = (
+            await self.session.execute(
+                select(DocumentSharing).where(
+                    DocumentSharing.url_id == url_id,
+                    DocumentSharing.expires_at > datetime.now(timezone.utc),
+                )
             )
+        ).scalar_one_or_none()
+        if link is None or not link.visits or link.visits < 1:
+            raise not_found
 
-            return result["url"]
-        except AttributeError as e:
-            raise http_404(
-                msg="Shared URL link either expired or reached the limit of visits..."
-            ) from e
+        allowed = link.owner_id == user.id
+        if not allowed and link.share_to:
+            allowed = (
+                user.username in link.share_to
+                or (await self.get_user_mail(user)) in link.share_to
+            )
+        if not allowed:
+            raise not_found
+
+        url, filename, visits = link.url, link.filename, link.visits
+        await self.update_visits(url_id=url_id, visits_left=visits)
+        return {"url": url, "filename": filename, "visits_left": visits - 1}
 
     async def send_mail(
         self, user: TokenData, mail_to: Union[List[str], None], link: str
-    ) -> None:
-
-        if mail_to:
-
-            user_mail = await self.get_user_mail(user)
-            subj = f"DocFlow: {user.username} share a document"
-            content = f"""
-                    Visit the link: {link}, to access the document
-                    shared by {user.username} | {user_mail}.
-                    """
-
-            for mails in mail_to:
-                mail_service(
-                    mail_to=mails, subject=subj, content=content, file_path=None
-                )
-
-    async def confirm_access(self, user: TokenData, url_id: str | None) -> bool:
-        # check if login user is owner or to whom it is shared
-        stmt = select(DocumentSharing).where(DocumentSharing.url_id == url_id)
-
-        result = await self.session.execute(stmt)
-        try:
-            result = result.scalar_one_or_none().__dict__
-            user_mail = await self.get_user_mail(user)
-
-            return (
-                result.get("owner_id") == user.id
-                or user_mail in result.get("share_to")
-                or user.username in result.get("share_to")
+    ) -> bool:
+        """
+        Email the link to each recipient. Best effort: the link already exists, so a
+        mail problem is logged rather than failing the share. Returns True if every
+        email went out.
+        """
+        if not mail_to:
+            return True
+        if not (settings.email and settings.app_pw):
+            # Dev convenience, as for password reset links: without mail configured,
+            # put the link where the developer can find it.
+            docflow_logger.warning(
+                f"Mail is not configured; share link for {', '.join(mail_to)}: {link}"
             )
-        except Exception as e:
-            raise http_404(msg="The link has expired...") from e
+            return False
+
+        user_mail = await self.get_user_mail(user)
+        subject = f"{user.username} shared a file with you on DocFlow"
+        content = (
+            f"{user.username} ({user_mail}) shared a file with you.\n\n"
+            f"Open it here (you'll be asked to sign in): {link}\n\n"
+            f"The link works for a limited number of opens and expires after an hour."
+        )
+        all_sent = True
+        for address in mail_to:
+            try:
+                mail_service(mail_to=address, subject=subject, content=content)
+            except Exception as e:
+                docflow_logger.error(f"Could not email share link to {address}: {e}")
+                all_sent = False
+        return all_sent
 
     async def share_document(
         self,

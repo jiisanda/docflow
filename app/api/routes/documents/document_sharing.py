@@ -69,22 +69,44 @@ async def share_link_document(
             share_to=share_to,
         )
 
-        if len(share_to) > 0:
-            # Send email to the receiver
-            await repository.send_mail(user=user, mail_to=share_to, link=shareable_link)
-
-            # send a notification to the receiver
+        emailed = False
+        # Only for a new link: re-sending an existing one would notify people twice.
+        if share_to and not shareable_link["already_shared"]:
+            # In-app notification for recipients with an account (others are skipped).
             await notify_repository.notify(
                 user=user,
                 receivers=share_to,
                 filename=doc.__dict__["name"],
                 auth_repo=auth_repository,
             )
+            emailed = await repository.send_mail(
+                user=user, mail_to=share_to, link=shareable_link["shareable_link"]
+            )
 
-        return {"personal_url": pre_signed_url, "share_this": shareable_link}
+        return {
+            "personal_url": pre_signed_url,
+            "share_this": shareable_link,
+            "emailed": emailed,
+        }
 
     except KeyError as e:
         raise http_404(msg=f"No doc: {document}") from e
+
+
+@router.get("/doc/{url_id}/url", tags=["Document Sharing"], name="open_shared_link")
+async def open_shared_link(
+    url_id: str,
+    repository: DocumentSharingRepository = Depends(
+        get_repository(DocumentSharingRepository)
+    ),
+    user: TokenData = Depends(get_current_user),
+):
+    """
+    Open a shared link: counts one visit and returns the file's presigned URL as JSON
+    ({"url", "filename", "visits_left"}). The UI calls this with the user's token and
+    then sends the browser to `url`.
+    """
+    return await repository.open_shared(user=user, url_id=url_id)
 
 
 @router.get("/doc/{url_id}", tags=["Document Sharing"])
@@ -96,21 +118,11 @@ async def redirect_to_share(
     user: TokenData = Depends(get_current_user),
 ):
     """
-    Redirects to a shared document URL.
-
-    Args:
-        url_id (str): The ID of the shared document URL.
-        repository (DocumentSharingRepository): The repository for managing document sharing.
-        user (TokenData): The token data of the authenticated user.
-
-    Returns:
-        RedirectResponse: A redirect response to the shared document URL.
+    Same as /doc/{url_id}/url, but answers with a redirect to the file. Only useful
+    for API clients that send a bearer token; browsers use the UI link instead.
     """
-
-    if await repository.confirm_access(user=user, url_id=url_id):
-        redirect_url = await repository.get_redirect_url(url_id=url_id)
-
-        return RedirectResponse(redirect_url)
+    shared = await repository.open_shared(user=user, url_id=url_id)
+    return RedirectResponse(shared["url"])
 
 
 @router.post("/share/{document}", status_code=status.HTTP_200_OK, name="share_document")

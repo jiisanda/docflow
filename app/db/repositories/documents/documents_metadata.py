@@ -125,25 +125,28 @@ class DocumentMetadataRepository:
             await self.session.commit()
         return deleted_any
 
-    async def get_doc(self, filename: str) -> Dict[str, Any]:
+    async def get_doc(self, filename: str, shared_with: str) -> DocumentMetadata | None:
         """
-        Get document by filename irrespective of logged-in user.
-
-        Args:
-            self: The instance of the class.
-            filename (str): The name of the document.
-
-        Returns:
-            Dict[str, Any]: The document metadata.
+        A document named `filename`, owned by anyone, that `shared_with` (an email) has
+        been given access to. Used when a member with access uploads a new version.
+        Different owners can have files with the same name; if several were shared with
+        this user, the most recent one wins.
         """
-
         stmt = (
             select(DocumentMetadata)
             .where(DocumentMetadata.name == filename)
-            .where(self.doc_cls.status != StatusEnum.deleted)
+            .where(DocumentMetadata.status != StatusEnum.deleted)
+            .where(DocumentMetadata.access_to.any(shared_with))
+            .order_by(DocumentMetadata.created_at.desc())
         )
         result = await self.session.execute(stmt)
+        return result.scalars().first()
 
+    async def get_by_s3_url(self, s3_url: str) -> DocumentMetadata | None:
+        """The document stored at `s3_url` (unique per stored object)."""
+        result = await self.session.execute(
+            select(DocumentMetadata).where(DocumentMetadata.s3_url == s3_url)
+        )
         return result.scalar_one_or_none()
 
     async def upload(
@@ -223,8 +226,11 @@ class DocumentMetadataRepository:
         else:
             # This condition will be activated when, the new version of file is added by a privileged member
             # here privileged member is one who have access to update the document.
-            db_document = await self.get_doc(filename=document)
+            # A name can belong to several owners; the stored object's URL can't.
             changes = await self._extract_changes(document_patch)
+            db_document = await self.get_by_s3_url(changes.get("s3_url", ""))
+            if db_document is None:
+                raise http_404(msg=f"No Document with {document}")
 
             if changes:
                 await self._execute_update(db_document, changes)

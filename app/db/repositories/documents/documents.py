@@ -11,6 +11,10 @@ from starlette.responses import FileResponse
 
 from app.api.dependencies.constants import SUPPORTED_FILE_TYPES
 from app.api.dependencies.repositories import TempFileResponse, get_key, get_s3_url
+from app.api.dependencies.s3_presign import (
+    DOWNLOAD_URL_TTL_SECONDS,
+    presigned_get_url,
+)
 from app.core.config import settings
 from app.core.exceptions import http_400, http_404
 from app.db.repositories.documents.documents_metadata import DocumentMetadataRepository
@@ -166,35 +170,25 @@ class DocumentRepository:
         new_file_hash: str = await self._calculate_file_hash(file=file)
 
         if "status_code" in doc.keys():
-            # getting document irrespective of user
-            if get_doc := await metadata_repo.get_doc(filename=file.filename):
+            # Not the user's own file: is it someone else's file they may update?
+            logged_in_user = (
+                await user_repo.get_user(field="username", detail=user.username)
+            ).__dict__
+            if get_doc := await metadata_repo.get_doc(
+                filename=file.filename, shared_with=logged_in_user["email"]
+            ):
                 get_doc = get_doc.__dict__
-                # Check if logged-in user has update access
-                logged_in_user = (
-                    await user_repo.get_user(field="username", detail=user.username)
-                ).__dict__
-                if (get_doc["access_to"] is not None) and logged_in_user[
-                    "email"
-                ] in get_doc["access_to"]:
-                    if get_doc["file_hash"] != new_file_hash:
-                        docflow_logger.info(
-                            f"User has update access to file owned by: {get_doc['owner_id']}"
-                        )
-                        return await self._upload_new_version(
-                            doc=get_doc,
-                            file=file,
-                            contents=contents,
-                            file_type=file_type,
-                            new_file_hash=await self._calculate_file_hash(file=file),
-                            is_owner=False,
-                        )
-                else:
-                    return await self._upload_new_file(
+                if get_doc["file_hash"] != new_file_hash:
+                    docflow_logger.info(
+                        f"User has update access to file owned by: {get_doc['owner_id']}"
+                    )
+                    return await self._upload_new_version(
+                        doc=get_doc,
                         file=file,
-                        folder=folder,
                         contents=contents,
                         file_type=file_type,
-                        user=user,
+                        new_file_hash=new_file_hash,
+                        is_owner=False,
                     )
             return await self._upload_new_file(
                 file=file,
@@ -224,21 +218,25 @@ class DocumentRepository:
             "upload": "Nothing to update...",
         }
 
-    async def download(self, s3_url: str, name: str) -> Dict[str, str]:
+    async def download(self, s3_url: str, name: str) -> Dict[str, Any]:
+        """A short-lived link the browser downloads from directly, saved as `name`."""
+        key = await get_key(s3_url=s3_url)
+        if not key:
+            raise http_404(msg="File not found.")
 
-        key = get_key(s3_url=s3_url)
+        def _exists() -> None:
+            self.client.head_object(Bucket=settings.s3_bucket, Key=key)
 
         try:
-            await asyncio.to_thread(
-                self.s3_client.meta.client.download_file,
-                settings.s3_bucket,
-                await key,
-                r"/app/downloads/docflow_" + f"{name}",
-            )
+            # Fail here with a clear 404, not later in the browser with an S3 XML error.
+            await asyncio.to_thread(_exists)
         except ClientError as e:
-            raise http_404(msg=f"File not found: {e}") from e
+            raise http_404(msg="File not found.") from e
 
-        return {"message": f"successfully downloaded {name} in downloads folder."}
+        url = await presigned_get_url(
+            key, expires_in=DOWNLOAD_URL_TTL_SECONDS, download_as=name
+        )
+        return {"url": url, "expires_in": DOWNLOAD_URL_TTL_SECONDS}
 
     async def preview(self, document: Dict[str, Any]) -> FileResponse:
 

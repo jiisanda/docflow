@@ -9,7 +9,6 @@ services:
     # Bind mounts
     volumes:
       - ./:/usr/src/app:ro
-      - ./downloads:/app/downloads
       - ./logs:/usr/src/app/logs
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --proxy-headers --forwarded-allow-ips=*
 

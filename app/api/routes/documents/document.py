@@ -110,7 +110,8 @@ async def download(
         user (TokenData): The token data of the authenticated user.
 
     Returns:
-        object: The downloaded document.
+        dict: {"url": presigned GET URL, "expires_in": seconds}. The browser downloads
+        straight from storage; the file never passes through the API.
 
     Raises:
         HTTP_400: If no file name is provided.
