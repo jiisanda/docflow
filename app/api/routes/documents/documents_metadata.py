@@ -3,9 +3,9 @@ from uuid import UUID
 
 from fastapi import APIRouter, status, Body, Depends, Query, HTTPException
 
-from app.api.dependencies.repositories import get_repository
+from app.api.dependencies.repositories import get_key, get_repository
 from app.api.dependencies.auth_utils import get_current_user
-from app.core.exceptions import http_404
+from app.core.exceptions import http_403, http_404
 from app.db.repositories.auth.auth import AuthRepository
 from app.db.repositories.documents.documents_metadata import DocumentMetadataRepository
 from app.schemas.auth.bands import TokenData
@@ -42,6 +42,10 @@ async def upload_document_metadata(
     Returns:
         DocumentMetadataRead: The uploaded document metadata.
     """
+
+    key = await get_key(s3_url=document_upload.s3_url)
+    if not key or not key.startswith(f"{user.id}/") or ".." in key:
+        raise http_403(msg="s3_url must reference an object owned by the current user.")
 
     document_upload.owner_id = user.id
     return await repository.upload(document_upload=document_upload)
